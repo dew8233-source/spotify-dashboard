@@ -66,8 +66,7 @@
 <div class="panel row">
   <div>
     <div id="scatter" style="height:420px"></div>
-    <p class="note">Dots are see-through: darker areas mean more songs overlap there. The dashed line is the
-      overall trend; a flat line and r close to 0 mean song length has no relationship with popularity.</p>
+        <p class="note">Tip: drag to select songs, or use the zoom icon; double-click the chart to reset. Dots are see-through: darker areas mean more songs overlap there.
   </div>
   <div>
     <div id="box" style="height:420px"></div>
@@ -239,11 +238,11 @@ function drawBox() {
   });
   Plotly.react("box", traces, {
     title: { text: "Q3 · Tempo spread by genre", font: { size: 15 } },
-    yaxis: { title: "Tempo (BPM)", range: [40, 225], dtick: 40, tick0: 40 },
-    xaxis: { title: "Genre", categoryorder: "array", categoryarray: GENRES },
+    yaxis: { title: "Tempo (BPM)", range: [40, 225], dtick: 40, tick0: 40, fixedrange: true },
+    xaxis: { title: "Genre", categoryorder: "array", categoryarray: GENRES, fixedrange: true },
     showlegend: false,
     margin: { t: 45, r: 20, b: 50, l: 60 }
-  }, CONFIG);
+  }, CONFIG_FIXED;
 }
 
 // ---------- Legend and zero-popularity note ----------
