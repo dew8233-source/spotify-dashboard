@@ -5,15 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Spotify Genre Dashboard</title>
 <!--
-  Mini-Project 2 prototype: interactive dashboard of 6 Spotify genres.
+  Mini-Project 2: interactive dashboard of 6 Spotify genres.
   Views (one per research question):
-    Q1  Bar chart   - average popularity by genre
-    Q2  Scatter     - song length vs. popularity
+    Q1  Violin plot - popularity by genre (distribution, median, mean, song count)
+    Q2  Scatter     - song length vs. popularity, with trend line and correlation
     Q3  Box plot    - tempo spread by genre
   Linking:
-    - Click a bar           -> scatter and box plot show only that genre
-    - Box/lasso-select dots -> bar chart and box plot recompute for those songs
+    - Click a violin        -> scatter and box plot show only that genre
+    - Box/lasso-select dots -> violin plot and box plot recompute for those songs
+    - "Hide popularity 0"   -> every view drops songs Spotify scored 0
     - Hover any mark        -> tooltip with details
+  Changes after peer feedback:
+    1. Scatter dots are smaller and more transparent; trend line + r value added
+    2. Note explaining popularity-0 songs + option to hide them
+    3. Bar chart of averages replaced by a violin plot with median, mean and song counts
+    4. Popularity chart axis locked at 0-100 with zoom disabled
+    5. Note on Spotify's half/double tempo estimates under the tempo chart
   Data: data/spotify_6genres.csv (cleaned by prepare_data.py)
 -->
 <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
@@ -23,15 +30,17 @@
   header { padding: 20px 24px 8px; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   .sub { color: #555; font-size: 14px; margin: 0; }
-  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 8px 24px; font-size: 14px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 8px 24px; font-size: 14px; }
   button { font: inherit; padding: 6px 14px; border: 1px solid #999; border-radius: 6px; background: #fff; cursor: pointer; }
   button:hover { background: #eee; }
+  label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
   #status { color: #333; }
   .panel { background: #fff; border: 1px solid #d9d9d4; border-radius: 10px; margin: 12px 24px; padding: 8px; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   @media (max-width: 900px) { .row { grid-template-columns: 1fr; } }
   .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; padding: 0 24px; color: #333; }
   .sw { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .note { font-size: 13px; color: #555; margin: 4px 12px 8px; line-height: 1.45; }
 </style>
 </head>
 <body>
@@ -42,42 +51,91 @@
 
 <div class="controls">
   <button id="reset">Reset filters</button>
+  <label><input type="checkbox" id="hideZeros"> Hide songs with popularity 0</label>
   <span id="status">Loading data…</span>
 </div>
 <div class="legend" id="legend"></div>
 
 <!-- Q1: the main filter sits on top to set the visual hierarchy -->
-<div class="panel"><div id="bar" style="height:300px"></div></div>
+<div class="panel">
+  <div id="violin" style="height:360px"></div>
+  <p class="note" id="zeroNote"></p>
+</div>
 
 <!-- Q2 + Q3: enclosed together because both respond to the genre selection -->
 <div class="panel row">
-  <div id="scatter" style="height:420px"></div>
-  <div id="box" style="height:420px"></div>
+  <div>
+    <div id="scatter" style="height:420px"></div>
+    <p class="note">Dots are see-through: darker areas mean more songs overlap there. The dashed line is the
+      overall trend; a flat line and r close to 0 mean song length has no relationship with popularity.</p>
+  </div>
+  <div>
+    <div id="box" style="height:420px"></div>
+    <p class="note">Note: Spotify estimates tempo automatically and sometimes reports half or double the real
+      tempo (for example, a 95 BPM song measured as 190 BPM). This likely makes these ranges look wider than
+      they really are.</p>
+  </div>
 </div>
 
 <script>
 // ---------- Constants ----------
 const GENRES = ["reggae", "dancehall", "reggaeton", "afrobeat", "pop", "r-n-b"];
-// Okabe-Ito colorblind-safe palette; each genre keeps the same color in every view
+// Custom genre palette; each genre keeps the same color in every view
 const COLORS = {
   "reggae": "#009E73", "dancehall": "#C9A227", "reggaeton": "#E66101",
   "afrobeat": "#B2182B", "pop": "#0077BB", "r-n-b": "#F781BF"
 };
-// Shape encodes explicit vs. clean so color stays free for genre
-const SHAPES = { "Clean": "circle", "Explicit": "circle" };
 const CONFIG = { responsive: true, displaylogo: false };
+// The popularity chart is a filter, not something to zoom: hide its toolbar
+const CONFIG_FIXED = { responsive: true, displaylogo: false, displayModeBar: false };
 
 // ---------- State ----------
 let rows = [];               // all songs
-let selectedGenre = null;    // set by clicking a bar
+let selectedGenre = null;    // set by clicking a violin
 let brushedIds = null;       // Set of row ids from a scatter selection
+let hideZeros = false;       // set by the "Hide songs with popularity 0" checkbox
 
 // ---------- Helpers ----------
 const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+const median = a => {
+  const s = [...a].sort((x, y) => x - y), m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+// Format r so tiny values show as 0.00 instead of -0.00
+const fmtR = r => (Math.abs(r) < 0.005 ? 0 : r).toFixed(2);
 
-// Songs that pass the current filters
+// Pearson correlation between two equal-length arrays
+function correlation(x, y) {
+  const mx = mean(x), my = mean(y);
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < x.length; i++) {
+    sxy += (x[i] - mx) * (y[i] - my);
+    sxx += (x[i] - mx) ** 2;
+    syy += (y[i] - my) ** 2;
+  }
+  return sxx && syy ? sxy / Math.sqrt(sxx * syy) : 0;
+}
+
+// Least-squares line: returns { slope, intercept }
+function trendLine(x, y) {
+  const mx = mean(x), my = mean(y);
+  let sxy = 0, sxx = 0;
+  for (let i = 0; i < x.length; i++) {
+    sxy += (x[i] - mx) * (y[i] - my);
+    sxx += (x[i] - mx) ** 2;
+  }
+  const slope = sxx ? sxy / sxx : 0;
+  return { slope, intercept: my - slope * mx };
+}
+
+// All songs, minus popularity-0 songs when that option is on
+function baseRows() {
+  return hideZeros ? rows.filter(r => r.popularity > 0) : rows;
+}
+
+// Songs that pass every current filter
 function activeRows() {
-  return rows.filter(r =>
+  return baseRows().filter(r =>
     (!selectedGenre || r.track_genre === selectedGenre) &&
     (!brushedIds || brushedIds.has(r.id)));
 }
@@ -85,58 +143,85 @@ function activeRows() {
 function updateStatus() {
   const n = activeRows().length;
   let msg = `Showing ${n.toLocaleString()} of ${rows.length.toLocaleString()} songs`;
+  if (hideZeros) msg += ` · popularity-0 songs hidden`;
   if (selectedGenre) msg += ` · genre: ${selectedGenre}`;
   if (brushedIds) msg += ` · ${brushedIds.size} songs selected in scatter`;
   document.getElementById("status").textContent = msg;
 }
 
-// ---------- View 1: bar chart (Q1) ----------
-function drawBar() {
-  // Brushing in the scatter changes which songs are averaged
-  const base = brushedIds ? rows.filter(r => brushedIds.has(r.id)) : rows;
-  const avg = GENRES.map(g => {
-    const p = base.filter(r => r.track_genre === g).map(r => r.popularity);
-    return p.length ? mean(p) : 0;
-  });
-  const counts = GENRES.map(g => base.filter(r => r.track_genre === g).length);
-  // Fade unselected bars so the clicked genre stands out
-  const opacity = GENRES.map(g => !selectedGenre || g === selectedGenre ? 1 : 0.25);
+// ---------- View 1: violin plot (Q1) ----------
+function drawViolin() {
+  // Brushing in the scatter changes which songs are shown
+  const base = brushedIds ? baseRows().filter(r => brushedIds.has(r.id)) : baseRows();
+  const groups = GENRES.map(g => base.filter(r => r.track_genre === g).map(r => r.popularity));
 
-  Plotly.react("bar", [{
-    type: "bar", x: GENRES, y: avg,
-    marker: { color: GENRES.map(g => COLORS[g]), opacity },
-    customdata: counts,
-    hovertemplate: "<b>%{x}</b><br>Avg popularity: %{y:.1f}<br>Songs: %{customdata}<extra></extra>"
-  }], {
-    title: { text: "Q1 · Average popularity by genre (click a bar to filter)", font: { size: 15 } },
-    yaxis: { title: "Average popularity (0–100)", range: [0, 100] },
-    xaxis: { title: "Genre" },
-    margin: { t: 45, r: 20, b: 50, l: 60 },
-    transition: { duration: 300 }
-  }, CONFIG);
+  const traces = GENRES.map((g, i) => ({
+    type: "violin", name: g,
+    x: groups[i].map(() => g), y: groups[i],
+    line: { color: COLORS[g], width: 1.5 },
+    fillcolor: COLORS[g] + "55",
+    opacity: !selectedGenre || g === selectedGenre ? 1 : 0.25,  // fade unselected genres
+    box: { visible: true, width: 0.12 },                        // inner box: median and middle half
+    meanline: { visible: true, color: "#222", width: 2 },       // mean line
+    points: false, spanmode: "hard",                            // keep the shape inside 0-100
+    hoverinfo: "none"                                           // stats are in the labels below; clicks still work
+  }));
+
+  // Average, median and song count under each genre name
+  const ticktext = GENRES.map((g, i) => {
+    const n = groups[i].length;
+    return n ? `<b>${g}</b><br>avg ${mean(groups[i]).toFixed(1)} · median ${median(groups[i])}<br>n = ${n} songs`
+             : `<b>${g}</b><br>no songs<br>selected`;
+  });
+
+  Plotly.react("violin", traces, {
+    title: { text: "Q1 · Popularity by genre (click a genre to filter)", font: { size: 15 } },
+    yaxis: { title: "Popularity (0–100)", range: [0, 100], dtick: 20, fixedrange: true },
+    xaxis: { tickvals: GENRES, ticktext, categoryorder: "array", categoryarray: GENRES, fixedrange: true },
+    showlegend: false, violinmode: "overlay",
+    margin: { t: 45, r: 20, b: 80, l: 60 },
+    annotations: [{ text: "Shape = where songs cluster · inner box = middle half · black line = mean",
+      xref: "paper", yref: "paper", x: 1, y: 1.08, showarrow: false, font: { size: 11, color: "#666" }, xanchor: "right" }]
+  }, CONFIG_FIXED);
 }
 
 // ---------- View 2: scatter (Q2) ----------
 function drawScatter() {
   const shown = GENRES.filter(g => !selectedGenre || g === selectedGenre);
+  const data = baseRows().filter(r => shown.includes(r.track_genre));
+
   const traces = shown.map(g => {
-    const d = rows.filter(r => r.track_genre === g);
+    const d = data.filter(r => r.track_genre === g);
     return {
       type: "scattergl", mode: "markers", name: g,
       x: d.map(r => r.length_min), y: d.map(r => r.popularity),
-      customdata: d.map(r => [r.id, r.track_name, r.artists, r.explicit]),
-      marker: { color: COLORS[g], size: 5, opacity: 0.55,
-                symbol: d.map(r => SHAPES[r.explicit]) },
+      customdata: d.map(r => [r.id, r.track_name, r.artists]),
+      marker: { color: COLORS[g], size: 4, opacity: 0.25 },   // see-through: overlaps look darker
       hovertemplate: "<b>%{customdata[1]}</b><br>%{customdata[2]}<br>" +
         g + "<br>Length: %{x:.2f} min<br>Popularity: %{y}<extra></extra>"
     };
   });
+
+  // Trend line and correlation for the songs currently shown
+  const xs = data.map(r => r.length_min), ys = data.map(r => r.popularity);
+  const r = correlation(xs, ys);
+  const { slope, intercept } = trendLine(xs, ys);
+  traces.push({
+    type: "scatter", mode: "lines", name: "trend",
+    x: [0, 8], y: [intercept, intercept + slope * 8],
+    line: { color: "#222", width: 2, dash: "dash" },
+    hovertemplate: `Trend line<br>r = ${fmtR(r)}<extra></extra>`
+  });
+
   Plotly.react("scatter", traces, {
     title: { text: "Q2 · Song length vs. popularity (drag to select)", font: { size: 15 } },
     xaxis: { title: "Length (minutes)", range: [0, 8], dtick: 1 },
     yaxis: { title: "Popularity (0–100)", range: [-3, 103] },
     dragmode: "select", showlegend: false,
-    margin: { t: 45, r: 20, b: 50, l: 60 }
+    margin: { t: 45, r: 20, b: 50, l: 60 },
+    annotations: [{ text: `Trend line: r = ${fmtR(r)}` + (Math.abs(r) < 0.1 ? " (no correlation)" : ""),
+      xref: "paper", yref: "paper", x: 0.98, y: 0.98, xanchor: "right", showarrow: false,
+      bgcolor: "rgba(255,255,255,0.85)", bordercolor: "#999", borderwidth: 1, font: { size: 12 } }]
   }, CONFIG);
 }
 
@@ -161,37 +246,52 @@ function drawBox() {
   }, CONFIG);
 }
 
-// ---------- Legend (same colors as every view) ----------
+// ---------- Legend and zero-popularity note ----------
 function drawLegend() {
-  const genres = GENRES.map(g =>
+  document.getElementById("legend").innerHTML = GENRES.map(g =>
     `<span><span class="sw" style="background:${COLORS[g]}"></span>${g}</span>`).join("");
-  document.getElementById("legend").innerHTML =
-    genres;
 }
 
-function redrawAll() { drawBar(); drawScatter(); drawBox(); updateStatus(); }
+function drawZeroNote() {
+  const zeros = rows.filter(r => r.popularity === 0).length;
+  document.getElementById("zeroNote").textContent =
+    `Note: ${zeros.toLocaleString()} songs have a popularity of 0. These are real Spotify scores for ` +
+    `tracks with very little recent listening, not missing data. They pull some genres' averages down ` +
+    `(especially reggae and reggaeton). Use "Hide songs with popularity 0" to compare without them.`;
+}
+
+function redrawAll() { drawViolin(); drawScatter(); drawBox(); updateStatus(); }
 
 // ---------- Linking ----------
 function wireEvents() {
-  // Click a bar: toggle the genre filter, clear any scatter selection
-  document.getElementById("bar").on("plotly_click", ev => {
-    const g = ev.points[0].x;
+  // Click a violin: toggle the genre filter, clear any scatter selection
+  document.getElementById("violin").on("plotly_click", ev => {
+    const g = ev.points[0].data.name;
     selectedGenre = selectedGenre === g ? null : g;
     brushedIds = null;
     redrawAll();
   });
 
-  // Select dots in the scatter: recompute bar averages and tempo boxes
+  // Select dots in the scatter: recompute the violin and box plots for those songs
   const sc = document.getElementById("scatter");
   sc.on("plotly_selected", ev => {
-    if (!ev || !ev.points.length) { brushedIds = null; }
-    else { brushedIds = new Set(ev.points.map(p => p.customdata[0])); }
-    drawBar(); drawBox(); updateStatus();
+    const pts = ev ? ev.points.filter(p => p.customdata) : [];  // ignore the trend line
+    brushedIds = pts.length ? new Set(pts.map(p => p.customdata[0])) : null;
+    drawViolin(); drawBox(); updateStatus();
   });
-  sc.on("plotly_deselect", () => { brushedIds = null; drawBar(); drawBox(); updateStatus(); });
+  sc.on("plotly_deselect", () => { brushedIds = null; drawViolin(); drawBox(); updateStatus(); });
+
+  // Hide or show popularity-0 songs in every view
+  document.getElementById("hideZeros").addEventListener("change", e => {
+    hideZeros = e.target.checked;
+    brushedIds = null;
+    redrawAll();
+  });
 
   document.getElementById("reset").addEventListener("click", () => {
-    selectedGenre = null; brushedIds = null; redrawAll();
+    selectedGenre = null; brushedIds = null;
+    hideZeros = false; document.getElementById("hideZeros").checked = false;
+    redrawAll();
   });
 }
 
@@ -201,6 +301,7 @@ Papa.parse("data/spotify_6genres.csv", {
   complete: res => {
     rows = res.data.map((r, i) => ({ ...r, id: i, track_name: String(r.track_name), artists: String(r.artists) }));
     drawLegend();
+    drawZeroNote();
     redrawAll();
     wireEvents();
   },
